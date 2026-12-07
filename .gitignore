@@ -10,6 +10,7 @@ __pycache__/
 # Runtime data (projects, uploaded videos) — kept in Docker volume in compose
 /data/
 data/
+.run-data/
 
 # Generated caches
 *.log

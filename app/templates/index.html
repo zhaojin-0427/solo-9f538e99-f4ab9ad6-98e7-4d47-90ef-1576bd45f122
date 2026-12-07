@@ -64,6 +64,19 @@
           <span id="reviewBannerText"></span>
           <button id="btnBackToPlan" class="mini-btn" type="button">返回当前方案</button>
         </div>
+
+        <div class="switch-overlay" id="switchOverlay" hidden>
+          <div class="switch-card">
+            <div class="switch-spinner" aria-hidden="true"></div>
+            <div id="switchOverlayText">正在保存当前工程并准备新视频…</div>
+          </div>
+        </div>
+
+        <div class="switch-error" id="switchError" hidden>
+          <span id="switchErrorText"></span>
+          <button id="btnSwitchRetry" class="mini-btn" type="button">重试换片</button>
+          <button id="btnSwitchDismiss" class="mini-btn" type="button">知道了</button>
+        </div>
       </div>
 
       <div class="transport">

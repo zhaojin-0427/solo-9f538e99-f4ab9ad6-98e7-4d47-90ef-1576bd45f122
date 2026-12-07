@@ -127,7 +127,7 @@ function findConflicts(segments, boxes) {
 const state = {
   pid: null,
   boxes: [], cuts: [], tables: [],
-  videoUrl: null, videoMode: null,
+  videoUrl: null, videoMode: null, activeVideoSrc: null,
   durationMs: 0, width: 0, height: 0,
   plan: null, planDirty: false,
   review: { kind: 'plan', tableId: null },   // 'plan' | 'table'
@@ -142,6 +142,13 @@ const state = {
   invalidBoxIds: new Set(),
   saveTimer: null, recheckTimer: null,
   busy: false,
+  /* 换片状态机：所有异步回调都靠 switchSeq 判定自己是否已过期 */
+  switchSeq: 0,
+  switching: false,
+  pendingSave: null,   // { pid, name, boxes, cuts, seq } 切走前必须落回原工程的标记
+  savedPids: new Set(),
+  failedPids: new Set(),
+  lastSwitch: null,    // 最近一次换片选择，供失败后「重试换片」重放
 };
 
 const video = $('video');
@@ -173,7 +180,8 @@ function applyProjectData(p) {
   $('projectName').value = p.name || '';
 }
 
-async function loadProject(p) {
+async function loadProject(p, seq = state.switchSeq) {
+  if (isStaleSwitch(seq)) return; // 过期的载入结果：不得改动当前画面与标记
   applyProjectData(p);
   state.plan = null;
   state.planDirty = false;
@@ -183,35 +191,142 @@ async function loadProject(p) {
   state.focusConflictId = null;
   state.selectedBoxId = null;
   state.invalidBoxIds.clear();
+  state.pendingSave = null;
 
   const v = p.video || {};
   state.durationMs = v.duration_ms || 0;
   state.width = v.width || 0;
   state.height = v.height || 0;
   updateVideoMeta();
+  state.currentMs = 0;
+  updatePlayhead();
+  $('timeCur').textContent = fmtClock(0);
 
   if (v.file) {
     if (state.videoUrl && String(state.videoUrl).startsWith('blob:')) URL.revokeObjectURL(state.videoUrl);
     state.videoMode = 'server';
     state.videoUrl = `/api/projects/${p.id}/video`;
-    video.src = state.videoUrl;
+    state.activeVideoSrc = video.src = state.videoUrl;
+    video.pause();
     video.load();
     $('stageEmpty').hidden = true;
-  } else if (state.videoUrl && String(state.videoUrl).startsWith('blob:')) {
-    state.videoMode = 'local';
+  } else if (state.videoMode === 'local' && state.videoUrl
+             && String(state.videoUrl).startsWith('blob:')) {
+    // 本地 ObjectURL：换片流程已预先把新 blob 挂到 video 上，这里只确认可见性
+    state.activeVideoSrc = video.src || state.videoUrl;
     $('stageEmpty').hidden = true;
   } else {
+    if (state.videoUrl && String(state.videoUrl).startsWith('blob:')) URL.revokeObjectURL(state.videoUrl);
+    state.videoMode = null;
+    state.videoUrl = null;
+    state.activeVideoSrc = null;
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
     $('stageEmpty').hidden = false;
   }
 
   setSaveState('saved');
   renderAll();
-  refreshAllRechecks();
+  refreshAllRechecks(seq);
 }
 
-async function openProjectById(pid) {
+async function openProjectById(pid, seq = state.switchSeq) {
   const p = await api(`/api/projects/${encodeURIComponent(pid)}`);
-  await loadProject(p);
+  if (isStaleSwitch(seq)) return;
+  await loadProject(p, seq);
+}
+
+/* ============================================================
+ * 4b. 换片状态机
+ *   规则：先把待存标记落回【原工程】→ 备好新片 → 一起切换 video 与标记；
+ *   每次换片自增 switchSeq，所有晚到的回调（保存回执/复核/求解/载入）
+ *   发现序号或工程已变就立刻作废，绝不触碰当前画面、标记与保存提示。
+ * ============================================================ */
+function isStaleSwitch(seq) { return seq !== state.switchSeq; }
+
+function setSwitchingUI(on, detail) {
+  state.switching = on;
+  $('switchOverlay').hidden = !on;
+  if (on) {
+    $('switchOverlayText').textContent = detail || '正在保存当前工程并准备新视频…';
+    $('switchError').hidden = true;
+  }
+  document.body.classList.toggle('switch-busy', on);
+}
+
+/* 换片失败：撤遮罩、给原因与重试入口；不撤当前 video 源，原片继续可播 */
+function showSwitchError(message) {
+  setSwitchingUI(false);
+  $('switchErrorText').textContent = message;
+  $('switchError').hidden = false;
+}
+function clearSwitchError() {
+  $('switchError').hidden = true;
+}
+
+/* 取消尚未发出的防抖保存，取出必须落回【原工程】的标记快照 */
+function takePendingSave() {
+  clearTimeout(state.saveTimer);
+  clearTimeout(state.recheckTimer);
+  state.saveTimer = null;
+  state.recheckTimer = null;
+  if (!state.pid) return null;
+  if (state.savedPids.has(state.pid)) return null; // 当前标记已确认存回
+  const errors = validateBoxes();
+  if (errors.size) return { blocked: true, errorCount: errors.size };
+  return {
+    blocked: false,
+    pid: state.pid,
+    name: $('projectName').value,
+    boxes: deepClone(state.boxes),
+    cuts: deepClone(state.cuts),
+  };
+}
+
+/* 把旧标记存回旧工程；回执只记账，绝不 applyProjectData 覆盖当前画面 */
+async function persistBeforeSwitch(snapshot, seq) {
+  const p = await api(`/api/projects/${snapshot.pid}/state`, {
+    method: 'PUT',
+    body: JSON.stringify({ name: snapshot.name, boxes: snapshot.boxes, cuts: snapshot.cuts }),
+  });
+  if (isStaleSwitch(seq)) return; // 迟到的保存回执：静默丢弃
+  state.savedPids.add(snapshot.pid);
+  state.failedPids.delete(snapshot.pid);
+  return p;
+}
+
+/* 用独立的游离 video 预读元信息，绝不提前替换正在播放的画面 */
+function probeObjectUrl(url) {
+  return new Promise((resolve, reject) => {
+    const probe = document.createElement('video');
+    probe.preload = 'metadata';
+    const timer = setTimeout(() => {
+      probe.removeAttribute('src');
+      reject(new Error('读取视频元信息超时'));
+    }, 20000);
+    probe.onloadedmetadata = () => {
+      clearTimeout(timer);
+      const meta = {
+        duration_ms: Math.round((probe.duration || 0) * 1000),
+        width: probe.videoWidth || 0,
+        height: probe.videoHeight || 0,
+      };
+      probe.removeAttribute('src');
+      probe.load();
+      resolve(meta);
+    };
+    probe.onerror = () => {
+      clearTimeout(timer);
+      reject(new Error('浏览器无法解码该视频（文件可能损坏或格式不受支持）'));
+    };
+    probe.src = url;
+    probe.load();
+  });
+}
+
+function currentBlobUrl() {
+  return state.videoUrl && String(state.videoUrl).startsWith('blob:') ? state.videoUrl : null;
 }
 
 async function openLocalFile(file) {
@@ -220,50 +335,104 @@ async function openLocalFile(file) {
     toast('请选择视频文件（mp4/webm/mov 等）', 'warn');
     return;
   }
-  const url = URL.createObjectURL(file);
-  video.src = url;
-  video.load();
-  let meta;
-  try {
-    meta = await new Promise((resolve, reject) => {
-      video.onloadedmetadata = () => resolve({
-        duration_ms: Math.round((video.duration || 0) * 1000),
-        width: video.videoWidth || 0, height: video.videoHeight || 0,
-      });
-      video.onerror = () => reject(new Error('浏览器无法解码该视频'));
-    });
-  } catch (e) {
-    URL.revokeObjectURL(url);
-    toast(e.message, 'error');
+  // 换片等待中允许重选：不拦截，新选择会拿到更新的 seq，旧流程自动作废
+  const snapshot = takePendingSave();
+  if (snapshot?.blocked) {
+    setSaveState('error', `● 有 ${snapshot.errorCount} 个标记未通过校验，暂不能换片`);
+    toast('当前工程有标记未通过校验，请先修正标红项再换片（当前视频与编辑内容保持原样）', 'error', 6000);
     return;
   }
+  const seq = ++state.switchSeq;
+  const oldBlob = currentBlobUrl();
+  state.lastSwitch = { kind: 'local', file };
+  setSwitchingUI(true, '正在保存当前工程的标记，并读取本地视频…');
+
+  // 1) 先预读新片；此时原片仍在正常播放
+  const url = URL.createObjectURL(file);
+  let meta;
   try {
-    const p = await api('/api/projects', {
+    meta = await probeObjectUrl(url);
+  } catch (e) {
+    URL.revokeObjectURL(url);
+    if (!isStaleSwitch(seq)) {
+      showSwitchError(`新视频打不开：${e.message}。当前视频仍可播放，编辑内容原样保留，可重新选择或重试。`);
+    }
+    return;
+  }
+  if (isStaleSwitch(seq)) { URL.revokeObjectURL(url); return; }
+
+  // 2) 旧工程存好、新工程建好之前，不碰 video 元素与当前标记
+  let project;
+  try {
+    if (snapshot) await persistBeforeSwitch(snapshot, seq);
+    if (isStaleSwitch(seq)) { URL.revokeObjectURL(url); return; }
+    project = await api('/api/projects', {
       method: 'POST',
       body: JSON.stringify({ name: file.name.replace(/\.[^.]+$/, ''), video: { name: file.name, source: 'local', ...meta } }),
     });
-    if (state.videoUrl && String(state.videoUrl).startsWith('blob:') && state.videoUrl !== url) URL.revokeObjectURL(state.videoUrl);
-    state.videoUrl = url;
-    await loadProject(p);
-    toast(`已打开本地视频：${file.name}（${fmtClock(meta.duration_ms)}）`, 'ok');
   } catch (e) {
     URL.revokeObjectURL(url);
-    toast(`创建工程失败：${e.message}`, 'error');
+    if (!isStaleSwitch(seq)) {
+      if (snapshot) state.failedPids.add(snapshot.pid);
+      setSaveState('error', `● 保存失败：${e.message}（当前视频仍可播放，可重试换片）`);
+      showSwitchError(`换片失败：${e.message}。当前视频仍可播放，标记留在原处，可重试。`);
+    }
+    return;
   }
+  if (isStaleSwitch(seq)) { URL.revokeObjectURL(url); return; }
+
+  // 3) 旧工程已存好、新片已就绪：此刻才一起切换视频源与工程标记
+  state.videoMode = 'local';
+  state.videoUrl = url;
+  if (oldBlob && oldBlob !== url) URL.revokeObjectURL(oldBlob);
+  video.pause();
+  state.activeVideoSrc = video.src = url;
+  video.load();
+  await loadProject(project, seq);
+  if (isStaleSwitch(seq)) return;
+  setSwitchingUI(false);
+  toast(`已打开本地视频：${file.name}（${fmtClock(meta.duration_ms)}）；上一工程的禁挡区与剪口已保存`, 'ok', 5200);
 }
 
 async function loadDemo(reset = false) {
-  const btns = [$('btnLoadDemo'), $('btnEmptyDemo'), $('btnResetDemo')];
-  btns.forEach((b) => { b.disabled = true; });
-  try {
-    const p = await api('/api/demo', { method: 'POST', body: JSON.stringify({ reset }) });
-    await loadProject(p);
-    toast(reset ? '演示工程已重置' : '示例工程已载入：4 个禁挡区、6 个剪口、旧表 v1', 'ok', 4500);
-  } catch (e) {
-    toast(`载入示例失败：${e.message}`, 'error');
-  } finally {
-    btns.forEach((b) => { b.disabled = false; });
+  // 换片等待中同样允许重选，后一次选择胜出
+  const snapshot = takePendingSave();
+  if (snapshot?.blocked) {
+    setSaveState('error', `● 有 ${snapshot.errorCount} 个标记未通过校验，暂不能换片`);
+    toast('当前工程有标记未通过校验，请先修正标红项再载入示例片（当前视频与编辑内容保持原样）', 'error', 6000);
+    return;
   }
+  const seq = ++state.switchSeq;
+  const oldBlob = currentBlobUrl();
+  state.lastSwitch = { kind: 'demo', reset };
+  setSwitchingUI(true, reset ? '正在保存当前工程并重置示例片…' : '正在保存当前工程并载入示例片…');
+  try {
+    if (snapshot) await persistBeforeSwitch(snapshot, seq);
+    if (isStaleSwitch(seq)) return;
+    const p = await api('/api/demo', { method: 'POST', body: JSON.stringify({ reset }) });
+    if (isStaleSwitch(seq)) return;
+    // 新片（服务端视频）就绪后再撤掉本地 blob，避免失败时原片失去画面
+    if (oldBlob) URL.revokeObjectURL(oldBlob);
+    await loadProject(p, seq);
+    if (isStaleSwitch(seq)) return;
+    setSwitchingUI(false);
+    toast(reset ? '演示工程已重置' : '示例工程已载入：4 个禁挡区、6 个剪口、旧表 v1；上一工程标记已保存', 'ok', 5200);
+  } catch (e) {
+    if (!isStaleSwitch(seq)) {
+      if (snapshot) state.failedPids.add(snapshot.pid);
+      setSaveState('error', `● 保存失败：${e.message}（示例片未载入，可重试）`);
+      showSwitchError(`载入示例片失败：${e.message}。当前视频仍可播放，标记留在原处，可重试。`);
+    }
+  }
+}
+
+/* 换片失败后的重试：重放最后一次选择（文件对象由浏览器保留） */
+function retryLastSwitch() {
+  const last = state.lastSwitch;
+  clearSwitchError();
+  if (!last) return;
+  if (last.kind === 'local' && last.file) openLocalFile(last.file);
+  else if (last.kind === 'demo') loadDemo(!!last.reset);
 }
 
 function setSaveState(kind, text) {
@@ -276,37 +445,51 @@ function setSaveState(kind, text) {
 
 function markDirty() {
   state.planDirty = true;
+  state.savedPids.delete(state.pid);
+  if (state.switching) return; // 换片流程自己接管保存，避免防抖回执乱入
   setSaveState('saving');
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(flushSave, 600);
   clearTimeout(state.recheckTimer);
-  state.recheckTimer = setTimeout(refreshAllRechecks, 900);
+  state.recheckTimer = setTimeout(() => refreshAllRechecks(state.switchSeq), 900);
 }
 
-async function flushSave() {
+async function flushSave(seq = state.switchSeq) {
   if (!state.pid) return;
   if (state.invalidBoxIds.size) {
     setSaveState('error', '● 有标记未通过校验，暂未保存');
     return;
   }
+  const pid = state.pid;
   try {
-    const p = await api(`/api/projects/${state.pid}/state`, {
+    const p = await api(`/api/projects/${pid}/state`, {
       method: 'PUT',
       body: JSON.stringify({ name: $('projectName').value, boxes: state.boxes, cuts: state.cuts }),
     });
+    // 换片或又改过：迟到的回执不得覆盖当前画面、标记与保存提示
+    if (isStaleSwitch(seq) || state.pid !== pid) return;
+    state.savedPids.add(pid);
+    state.failedPids.delete(pid);
     applyProjectData(p);
-    setSaveState('saved');
+    if (!state.switching) setSaveState('saved');
   } catch (e) {
+    if (isStaleSwitch(seq) || state.pid !== pid) return;
+    state.failedPids.add(pid);
+    state.savedPids.delete(pid);
     setSaveState('error', `● 保存失败：${e.message}`);
   }
 }
 
-async function refreshAllRechecks() {
-  if (!state.pid || !state.tables.length) { renderVersions(); return; }
+async function refreshAllRechecks(seq = state.switchSeq) {
+  if (!state.pid || !state.tables.length) { if (!isStaleSwitch(seq)) renderVersions(); return; }
+  const pid = state.pid;
   await Promise.all(state.tables.map(async (t) => {
-    try { state.rechecks[t.id] = await api(`/api/projects/${state.pid}/tables/${encodeURIComponent(t.id)}/recheck`); }
-    catch { /* 忽略单次复核失败 */ }
+    try {
+      const rc = await api(`/api/projects/${pid}/tables/${encodeURIComponent(t.id)}/recheck`);
+      if (!isStaleSwitch(seq) && state.pid === pid) state.rechecks[t.id] = rc;
+    } catch { /* 忽略单次复核失败 */ }
   }));
+  if (isStaleSwitch(seq) || state.pid !== pid) return; // 旧工程的复核结果不得渲染到新画面
   renderVersions();
   if (state.review.kind === 'table') {
     state.panelConflicts = state.rechecks[state.review.tableId]?.conflicts || [];
@@ -653,6 +836,8 @@ function togglePlay() {
   else video.pause();
 }
 video.addEventListener('loadedmetadata', () => {
+  // 换片瞬间旧源可能迟到触发本事件：只接受当前工程登记的视频源
+  if (state.activeVideoSrc && video.src !== state.activeVideoSrc) return;
   if (Number.isFinite(video.duration) && video.duration > 0) state.durationMs = Math.round(video.duration * 1000);
   if (video.videoWidth) { state.width = video.videoWidth; state.height = video.videoHeight; }
   updateVideoMeta();
@@ -1045,13 +1230,18 @@ $('segTbody').addEventListener('click', (e) => {
 
 async function runSolve() {
   if (!state.pid) { toast('请先打开视频', 'warn'); return null; }
+  if (state.switching) return null;
+  const seq = state.switchSeq;
+  const pid = state.pid;
   const errors = validateBoxes();
   if (errors.size) { toast('禁挡区时刻/坐标有误，请先修正标红项', 'error'); renderBoxList(); return null; }
-  await flushSave();
+  await flushSave(seq);
+  if (isStaleSwitch(seq) || state.pid !== pid) return null;
   const btn = $('btnSolve');
   btn.disabled = true; btn.textContent = '求解中…';
   try {
-    const r = await api(`/api/projects/${state.pid}/solve`, { method: 'POST' });
+    const r = await api(`/api/projects/${pid}/solve`, { method: 'POST' });
+    if (isStaleSwitch(seq) || state.pid !== pid) return null; // 旧工程的求解结果不得渲染
     state.plan = r;
     state.planDirty = false;
     state.review = { kind: 'plan', tableId: null };
@@ -1065,10 +1255,12 @@ async function runSolve() {
     else toast('排不满全片，下载将被阻止', 'error', 5000);
     return r;
   } catch (e) {
-    toast(`求解失败：${e.message}`, 'error');
+    if (!isStaleSwitch(seq) && state.pid === pid) toast(`求解失败：${e.message}`, 'error');
     return null;
   } finally {
-    btn.disabled = false; btn.textContent = '⚙ 生成最优配位（大窗总时长最长）';
+    if (!isStaleSwitch(seq) && state.pid === pid) {
+      btn.disabled = false; btn.textContent = '⚙ 生成最优配位（大窗总时长最长）';
+    }
   }
 }
 $('btnSolve').addEventListener('click', runSolve);
@@ -1110,11 +1302,19 @@ $('versionList').addEventListener('click', async (e) => {
   if (!btn || !card) return;
   const tid = card.dataset.id;
   if (btn.dataset.act === 'review') {
+    const seq = state.switchSeq;
+    const pid = state.pid;
     state.review = { kind: 'table', tableId: tid };
     state.focusConflictId = null;
     if (!state.rechecks[tid]) {
-      try { state.rechecks[tid] = await api(`/api/projects/${state.pid}/tables/${encodeURIComponent(tid)}/recheck`); }
-      catch (err) { toast(`复核失败：${err.message}`, 'error'); }
+      try {
+        const rc = await api(`/api/projects/${pid}/tables/${encodeURIComponent(tid)}/recheck`);
+        if (isStaleSwitch(seq) || state.pid !== pid) return; // 旧工程的复核结果不得渲染
+        state.rechecks[tid] = rc;
+      } catch (err) {
+        if (!isStaleSwitch(seq) && state.pid === pid) toast(`复核失败：${err.message}`, 'error');
+        return;
+      }
     }
     state.panelConflicts = state.rechecks[tid]?.conflicts || [];
     renderVersions();
@@ -1142,24 +1342,30 @@ $('btnBackToPlan').addEventListener('click', () => {
 
 $('btnSaveTable').addEventListener('click', async () => {
   if (!state.pid) { toast('请先打开视频', 'warn'); return; }
+  if (state.switching) return;
+  const seq = state.switchSeq;
+  const pid = state.pid;
   if (!state.plan || state.planDirty) {
     const r = await runSolve();
-    if (!r || !r.feasible) return;
+    if (!r || !r.feasible || isStaleSwitch(seq) || state.pid !== pid) return;
   }
   const name = $('versionName').value.trim();
   const btn = $('btnSaveTable');
   btn.disabled = true; btn.textContent = '保存中…';
   try {
-    const r = await api(`/api/projects/${state.pid}/tables`, { method: 'POST', body: JSON.stringify({ name }) });
+    const r = await api(`/api/projects/${pid}/tables`, { method: 'POST', body: JSON.stringify({ name }) });
+    if (isStaleSwitch(seq) || state.pid !== pid) return; // 旧工程的版本回执不得覆盖新画面
     applyProjectData(r.project);
     $('versionName').value = '';
     renderAll();
-    await refreshAllRechecks();
-    toast(`已保存版本「${r.table.name}」，可在历史列表核看`, 'ok');
+    await refreshAllRechecks(seq);
+    if (!isStaleSwitch(seq) && state.pid === pid) toast(`已保存版本「${r.table.name}」，可在历史列表核看`, 'ok');
   } catch (e) {
-    toast(`保存失败：${e.message}`, 'error');
+    if (!isStaleSwitch(seq) && state.pid === pid) toast(`保存失败：${e.message}`, 'error');
   } finally {
-    btn.disabled = false; btn.textContent = '保存当前方案';
+    if (!isStaleSwitch(seq) && state.pid === pid) {
+      btn.disabled = false; btn.textContent = '保存当前方案';
+    }
   }
 });
 
@@ -1244,11 +1450,23 @@ function showDownloadGate(message, kind = 'bad') {
 
 async function downloadTable(ref, fmt) {
   if (!state.pid) { toast('请先打开视频并生成方案', 'warn'); return; }
-  if (ref === 'current') await flushSave();
+  if (state.switching) return;
+  const seq = state.switchSeq;
+  const pid = state.pid;
+  if (ref === 'current') await flushSave(seq);
+  if (isStaleSwitch(seq) || state.pid !== pid) return;
   let res;
   try {
-    res = await fetch(`/api/projects/${state.pid}/download?table=${encodeURIComponent(ref)}&format=${fmt}`);
-  } catch (e) { toast(`下载请求失败：${e.message}`, 'error'); return; }
+    res = await fetch(`/api/projects/${pid}/download?table=${encodeURIComponent(ref)}&format=${fmt}`);
+  } catch (e) {
+    if (!isStaleSwitch(seq) && state.pid === pid) toast(`下载请求失败：${e.message}`, 'error');
+    return;
+  }
+  // 换片后晚到的下载回执（无论成功失败）都不得改动当前画面/标记/提示
+  if (isStaleSwitch(seq) || state.pid !== pid) {
+    if (res.ok) { try { await res.blob(); } catch { /* 消费掉即可 */ } }
+    return;
+  }
 
   if (!res.ok) {
     let data = {};
@@ -1267,7 +1485,7 @@ async function downloadTable(ref, fmt) {
       showDownloadGate(`⛔ ${data.message || '旧表挡住内容，下载已暂停'}`, 'bad');
       toast('旧表挡住当前内容，下载已暂停 — 请点冲突跳转核对', 'warn', 5200);
       $('conflictCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
-      refreshAllRechecks();
+      refreshAllRechecks(seq);
     } else if (res.status === 409 && data.code === 'INFEASIBLE') {
       showDownloadGate(`⛔ ${data.message || '全片排不满，不能下载'}`, 'bad');
       toast('全片排不满，下载被阻止', 'error', 5000);
@@ -1283,6 +1501,7 @@ async function downloadTable(ref, fmt) {
   }
 
   const blob = await res.blob();
+  if (isStaleSwitch(seq) || state.pid !== pid) return;
   const cd = res.headers.get('Content-Disposition') || '';
   let name = `coord-table.${fmt}`;
   const star = /filename\*=UTF-8''([^;]+)/i.exec(cd);
@@ -1324,17 +1543,24 @@ $('btnResetDemo').addEventListener('click', async () => {
   if (!window.confirm('确定重置演示工程？将清除你添加的标记、补标与版本，恢复初始示例。')) return;
   await loadDemo(true);
 });
+$('btnSwitchRetry').addEventListener('click', retryLastSwitch);
+$('btnSwitchDismiss').addEventListener('click', clearSwitchError);
 
 $('btnDemoSupplement').addEventListener('click', async () => {
-  if (!state.pid) { await loadDemo(false); }
+  if (!state.pid) { await loadDemo(false); return; }
+  if (state.switching) return;
+  const seq = state.switchSeq;
+  const pid = state.pid;
   const tid = state.review.kind === 'table' ? state.review.tableId : (state.tables[0]?.id || null);
   const btn = $('btnDemoSupplement');
   btn.disabled = true; btn.textContent = '补标中…';
   try {
-    const r = await api(`/api/projects/${state.pid}/demo-supplement`, {
+    const r = await api(`/api/projects/${pid}/demo-supplement`, {
       method: 'POST', body: JSON.stringify({ table_id: tid }),
     });
+    if (isStaleSwitch(seq) || state.pid !== pid) return; // 旧工程的补标回执不得叠到新片
     applyProjectData(r.project);
+    state.savedPids.add(pid);
     state.rechecks[r.table_id] = r.recheck;
     state.review = { kind: 'table', tableId: r.table_id };
     state.panelConflicts = r.recheck.conflicts || [];
@@ -1344,9 +1570,11 @@ $('btnDemoSupplement').addEventListener('click', async () => {
     toast(`已补标「${r.project.boxes[r.project.boxes.length - 1].label}」：旧表发现 ${r.recheck.conflicts.length} 处冲突，下载已暂停`, 'warn', 5600);
     $('conflictCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (e) {
-    toast(`演示补标失败：${e.message}`, 'error');
+    if (!isStaleSwitch(seq) && state.pid === pid) toast(`演示补标失败：${e.message}`, 'error');
   } finally {
-    btn.disabled = false; btn.textContent = '🧪 演示补标（触发旧表冲突拦截）';
+    if (!isStaleSwitch(seq) && state.pid === pid) {
+      btn.disabled = false; btn.textContent = '🧪 演示补标（触发旧表冲突拦截）';
+    }
   }
 });
 
@@ -1380,10 +1608,12 @@ async function init() {
     $('footerHealth').className = 'footer-health bad';
   }
   // 首次打开：若已有演示工程则自动载入，否则停在空状态引导
+  const bootSeq = state.switchSeq;
   try {
     const list = await api('/api/projects');
+    if (isStaleSwitch(bootSeq)) return; // 启动期间用户已手动选片，自动载入让位
     const demo = (list.projects || []).find((p) => p.id === 'demo-training') || (list.projects || [])[0];
-    if (demo) await openProjectById(demo.id);
+    if (demo) await openProjectById(demo.id, bootSeq);
   } catch { /* 后端未启动时页面仍可静态展示 */ }
 }
 
