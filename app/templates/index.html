@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>手语窗配位台 · 培训片禁挡区与剪口调度</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">手</div>
+    <div class="brand-text">
+      <h1>手语窗配位台</h1>
+      <p>打开培训片 · 拖框标禁挡区 · 填生效时刻 · 标剪口 · 最优四角小窗配位</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <input id="videoFileInput" type="file" accept="video/*,.mp4,.webm,.mov,.mkv" hidden>
+    <button id="btnOpenLocal" class="btn btn-primary" type="button">📂 打开本地视频</button>
+    <button id="btnLoadDemo" class="btn btn-accent" type="button">🎬 载入示例片 / 演示工程</button>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ============================ 左：画面 + 时间轴 + 冲突 ============================ -->
+  <section class="col-main">
+    <div class="card project-bar">
+      <label class="project-name-label">
+        工程名
+        <input id="projectName" type="text" maxlength="80" placeholder="未命名工程" autocomplete="off">
+      </label>
+      <span id="saveState" class="save-state" data-state="idle">● 未修改</span>
+      <span id="videoMeta" class="video-meta">尚未加载视频</span>
+    </div>
+
+    <div class="card stage-card" id="stageCard">
+      <div class="stage-toolbar">
+        <div class="tool-group" role="group" aria-label="画面工具">
+          <button class="tool-btn is-active" data-tool="draw" type="button">✛ 拖框画禁挡区</button>
+          <button class="tool-btn" data-tool="select" type="button">↖ 选择 / 移动框</button>
+        </div>
+        <div class="stage-hint" id="stageHint">在画面上按住左键拖出禁挡框；切到「选择 / 移动」可拖动框体或拖右下角缩放。</div>
+      </div>
+
+      <div class="stage-wrap" id="stageWrap">
+        <video id="video" playsinline preload="metadata"></video>
+        <canvas id="overlay"></canvas>
+
+        <div class="stage-empty" id="stageEmpty">
+          <div class="empty-inner">
+            <div class="empty-icon">🎞️</div>
+            <p class="empty-title">还没有打开视频</p>
+            <p class="empty-desc">打开本地培训片，或载入内置 24 秒示例片开始配位</p>
+            <div class="empty-actions">
+              <button id="btnEmptyOpen" class="btn btn-primary" type="button">📂 打开本地视频</button>
+              <button id="btnEmptyDemo" class="btn btn-accent" type="button">🎬 载入示例片</button>
+            </div>
+            <p class="muted">也可以把视频文件直接拖到画面区域</p>
+          </div>
+        </div>
+
+        <div class="review-banner" id="reviewBanner" hidden>
+          <span id="reviewBannerText"></span>
+          <button id="btnBackToPlan" class="mini-btn" type="button">返回当前方案</button>
+        </div>
+      </div>
+
+      <div class="transport">
+        <button id="btnPlay" class="btn icon-btn" type="button" title="播放 / 暂停（空格）">▶</button>
+        <button id="btnStepBack" class="btn icon-btn text-icon" type="button" title="后退 100 毫秒">−100ms</button>
+        <button id="btnStepFwd" class="btn icon-btn text-icon" type="button" title="前进 100 毫秒">+100ms</button>
+        <span class="time-readout"><b id="timeCur">00:00.000</b><span class="time-sep">/</span><span id="timeDur">00:00.000</span></span>
+        <select id="rateSelect" class="rate-select" aria-label="播放倍速">
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1.0×</option>
+          <option value="1.5">1.5×</option>
+          <option value="2">2.0×</option>
+        </select>
+        <div class="transport-spacer"></div>
+        <div class="legend" aria-hidden="true">
+          <span class="legend-item"><i class="lg lg-box-active"></i>生效禁挡区</span>
+          <span class="legend-item"><i class="lg lg-box-inactive"></i>未生效</span>
+          <span class="legend-item"><i class="lg lg-window"></i>手语窗</span>
+          <span class="legend-item"><i class="lg lg-conflict"></i>遮挡冲突</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card timeline-card">
+      <div class="card-head">
+        <h2>时间轴 · 拖进度核看叠框</h2>
+        <div class="tl-actions">
+          <button id="btnAddCutAtPlay" class="btn btn-small" type="button">＋ 在播放位置加剪口</button>
+        </div>
+      </div>
+      <div class="timeline" id="timeline">
+        <div class="tl-grid-row tl-ruler-row">
+          <span class="tl-row-label">时刻</span>
+          <div class="tl-lane"><div class="tl-ruler" id="tlRuler"></div></div>
+        </div>
+        <div id="tlBoxRows"></div>
+        <div class="tl-grid-row">
+          <span class="tl-row-label">剪口</span>
+          <div class="tl-lane" id="tlCutLane"></div>
+        </div>
+        <div class="tl-grid-row">
+          <span class="tl-row-label">配位窗</span>
+          <div class="tl-lane" id="tlSegLane"></div>
+        </div>
+        <div class="tl-playhead" id="tlPlayhead"><i class="tl-playhead-line" id="tlPlayheadLine"></i></div>
+      </div>
+      <p class="timeline-hint">拖动时间轴任意位置即可 scrub；各行分别是禁挡区生效区间、剪口（菱形）与配位分段（绿＝1/3 大窗，蓝＝1/4 小窗）。点击禁挡条可跳到其生效时刻。</p>
+    </div>
+
+    <div class="card conflict-card" id="conflictCard" hidden>
+      <div class="card-head">
+        <h2>⚠ 遮挡冲突复核 <span id="conflictCount" class="count-badge badge-danger">0</span></h2>
+        <button id="btnClearConflict" class="btn btn-small" type="button">清除画面高亮</button>
+      </div>
+      <p class="panel-hint">点击「跳转画面」会暂停并跳到冲突中点，画面上红框标出被挡的禁挡区与交集。</p>
+      <div id="conflictList" class="conflict-list"></div>
+    </div>
+  </section>
+
+  <!-- ============================ 右：标记 / 求解 / 版本 ============================ -->
+  <aside class="col-side">
+    <section class="card panel">
+      <div class="card-head">
+        <h2>禁挡区 <span id="boxCount" class="count-badge">0</span></h2>
+        <button id="btnAddBox" class="btn btn-small" type="button">＋ 新建框</button>
+      </div>
+      <p class="panel-hint">拖框后在此填写该区域的<b>生效 / 解除时刻（毫秒）</b>，例如 0 与 15000。</p>
+      <div id="boxList" class="box-list"></div>
+    </section>
+
+    <section class="card panel">
+      <div class="card-head">
+        <h2>允许挪窗的剪口 <span id="cutCount" class="count-badge">0</span></h2>
+      </div>
+      <p class="panel-hint">换角或改尺寸只允许发生在剪口；相邻两次实际变动至少相隔 <b>2000ms</b>。</p>
+      <div id="cutList" class="cut-list"></div>
+    </section>
+
+    <section class="card panel solve-panel">
+      <div class="card-head"><h2>最优配位方案</h2></div>
+      <button id="btnSolve" class="btn btn-primary btn-block" type="button">⚙ 生成最优配位（大窗总时长最长）</button>
+      <div id="solveSummary" class="solve-summary is-empty">尚未求解。点击按钮，调度器将在所有覆盖全片的合法方案中选出 1/3 大窗显示最久的一种。</div>
+      <div id="solveError" class="solve-error" hidden></div>
+      <div id="segTableWrap" class="seg-table-wrap" hidden>
+        <table class="seg-table">
+          <thead><tr><th>#</th><th>时间范围 (s)</th><th>角位</th><th>尺寸</th></tr></thead>
+          <tbody id="segTbody"></tbody>
+        </table>
+      </div>
+      <div class="download-row">
+        <button id="btnDownloadCsv" class="btn btn-success btn-block" type="button">⬇ 下载整片配位表 (CSV)</button>
+        <button id="btnDownloadJson" class="btn btn-ghost btn-block" type="button">下载 JSON（含标记与版本信息）</button>
+      </div>
+      <div id="downloadGate" class="download-gate" hidden></div>
+    </section>
+
+    <section class="card panel">
+      <div class="card-head"><h2>历史配位表（补标后仍可核看）</h2></div>
+      <div class="version-save-row">
+        <input id="versionName" type="text" maxlength="60" placeholder="新版本名（可选）" autocomplete="off">
+        <button id="btnSaveTable" class="btn btn-small" type="button">保存当前方案</button>
+      </div>
+      <div id="versionList" class="version-list"></div>
+    </section>
+
+    <section class="card panel demo-panel">
+      <h2>补标 / 自测</h2>
+      <p class="panel-hint">一键追加一个压住当前旧表首窗位的禁挡框，复现完整链路：旧表挡住内容 → 下载暂停 → 点冲突跳转画面 → 重新求解后下载。</p>
+      <button id="btnDemoSupplement" class="btn btn-warn btn-block" type="button">🧪 演示补标（触发旧表冲突拦截）</button>
+      <button id="btnResetDemo" class="btn btn-ghost btn-block btn-small" type="button">重置演示工程与示例标记</button>
+    </section>
+  </aside>
+</main>
+
+<footer class="footer">
+  <span>手语窗配位台 · Flask + 原生 JS + 动态规划调度器 · 支持 Docker Compose 启动</span>
+  <span id="footerHealth" class="footer-health">API 检测中…</span>
+</footer>
+
+<div id="toastHost" class="toast-host" aria-live="polite"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
